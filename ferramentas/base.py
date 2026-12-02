@@ -6,24 +6,36 @@ Cada projeto vive em projects/<slug>/:
     nodes/<COD>.json  um arquivo por nó (brief, tela, pedido, imagem, referencia, video, modelo, ds)
     images/<COD>.png  · thumbs/<COD>.jpg · refs/<COD>.<ext> · ds/<COD>/design-system.html · lixeira/
 
-Contrato dos nós: .claude/skills/neo-stitch/modelo.md. Toda escrita passa por `travado(slug)` (fcntl) e `gravar_json`
+Contrato dos nós: .claude/skills/neo-stitch/modelo.md. Toda escrita passa por `travado(slug)` (fcntl/msvcrt) e `gravar_json`
 (temp + rename), então o servidor e os scripts do Claude nunca perdem a escrita um do outro.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, date
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:            # Windows
+    fcntl = None
+    import msvcrt
+
+# No Windows, a saída redirecionada (o Claude lendo os scripts) usa cp1252 e quebra com "→", "…" etc.
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, 'reconfigure') and (getattr(_s, 'encoding', '') or '').lower().replace('-', '') != 'utf8':
+        _s.reconfigure(encoding='utf-8', errors='replace')
 
 RAIZ = Path(__file__).resolve().parent.parent
 PROJETOS = RAIZ / 'projects'
@@ -113,7 +125,41 @@ def gravar_json(caminho: Path, dados) -> None:
     caminho.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=caminho.parent, suffix='.tmp', delete=False) as f:
         json.dump(dados, f, ensure_ascii=False, indent=1)
-    os.replace(f.name, caminho)
+    substituir(f.name, caminho)
+
+
+def substituir(origem, destino) -> None:
+    """os.replace; no Windows o destino aberto por um leitor dá PermissionError por um instante: tenta de novo."""
+    for tentativa in range(50):
+        try:
+            os.replace(origem, destino)
+            return
+        except PermissionError:
+            if os.name != 'nt' or tentativa == 49:
+                raise
+            time.sleep(0.02)
+
+
+def _travar(f) -> None:
+    if fcntl:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        return
+    f.seek(0)
+    while True:                # msvcrt.LK_LOCK desiste depois de ~10 s: espera para sempre, como o flock
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+            return
+        except OSError:
+            continue
+
+
+def _destravar(f) -> None:
+    if fcntl:
+        fcntl.flock(f, fcntl.LOCK_UN)
+        return
+    f.flush()
+    f.seek(0)
+    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 @contextmanager
@@ -121,11 +167,11 @@ def travado(slug: str):
     """Trava exclusiva do projeto (servidor e scripts): ler → mudar → gravar sem corrida."""
     pasta(slug).mkdir(parents=True, exist_ok=True)
     with open(pasta(slug) / '.lock', 'w') as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        _travar(f)
         try:
             yield
         finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+            _destravar(f)
 
 
 # ---------- projetos ----------
@@ -453,10 +499,20 @@ def gravar_chave(nome: str, valor: str) -> None:
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
         f.write('\n'.join(linhas) + ('\n' if linhas else ''))
-    os.replace(tmp, ENV)
+    substituir(tmp, ENV)
 
 
-CHROME = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+def _achar_chrome() -> Path:
+    """Chrome (ou Edge, que também é Chromium) no macOS, Windows ou Linux."""
+    candidatos = [Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')]
+    for base in filter(None, (os.environ.get('PROGRAMFILES'), os.environ.get('PROGRAMFILES(X86)'), os.environ.get('LOCALAPPDATA'))):
+        candidatos += [Path(base) / 'Google' / 'Chrome' / 'Application' / 'chrome.exe',
+                       Path(base) / 'Microsoft' / 'Edge' / 'Application' / 'msedge.exe']
+    candidatos += [Path(p) for p in map(shutil.which, ('google-chrome', 'chromium', 'chromium-browser')) if p]
+    return next((c for c in candidatos if c.exists()), candidatos[0])
+
+
+CHROME = _achar_chrome()
 
 
 def captura_velha(d: Path) -> bool:
@@ -491,8 +547,8 @@ def capturar(d: Path, url: str) -> bool:
     if not tmp.exists() or tmp.stat().st_size < 1000:
         tmp.unlink(missing_ok=True)
         return False
-    subprocess.run(['sips', '-Z', '1280', str(tmp)], capture_output=True)   # o cartão tem 720 px: 1280 basta
-    os.replace(tmp, d / 'captura.png')
+    reduzir(tmp, 1280)   # o cartão tem 720 px: 1280 basta
+    substituir(tmp, d / 'captura.png')
     return True
 
 
@@ -518,25 +574,79 @@ def ouvinte_vivo() -> bool:
 def enfileirar(slug: str, id_: str, acao: str) -> None:
     linha = json.dumps({'ts': agora(), 'projeto': slug, 'id': id_, 'acao': acao}, ensure_ascii=False)
     with open(FILA, 'a', encoding='utf-8') as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        _travar(f)
         f.write(linha + '\n')
-        fcntl.flock(f, fcntl.LOCK_UN)
+        _destravar(f)
 
 
 # ---------- arquivos ----------
 
+# Imagens: o sips no macOS (sem dependências); no Windows e no Linux, o ffmpeg/ffprobe (o mesmo das capas dos vídeos).
+SIPS = shutil.which('sips')
+
+
+def _ffmpeg(*args: str) -> None:
+    if not shutil.which('ffmpeg'):
+        raise RuntimeError('instale o ffmpeg (no Windows: winget install Gyan.FFmpeg) para as miniaturas')
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', *args], capture_output=True, check=True)
+
+
+def _escala(lado: int) -> str:
+    # o maior lado vira `lado` (como o sips -Z), mantendo a proporção e dimensões pares
+    return f"scale='if(gte(iw,ih),{lado},-2)':'if(gte(iw,ih),-2,{lado})'"
+
+
 def miniatura(origem: Path, destino: Path, lado: int = 640) -> None:
-    """JPEG reduzido com o sips do macOS (sem dependências)."""
+    """JPEG reduzido."""
     destino.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['sips', '-s', 'format', 'jpeg', '-s', 'formatOptions', '82', '-Z', str(lado), str(origem),
-                    '--out', str(destino)], capture_output=True, check=True)
+    if SIPS:
+        subprocess.run([SIPS, '-s', 'format', 'jpeg', '-s', 'formatOptions', '82', '-Z', str(lado), str(origem),
+                        '--out', str(destino)], capture_output=True, check=True)
+    else:
+        _ffmpeg('-i', str(origem), '-frames:v', '1', '-vf', _escala(lado), '-q:v', '3', str(destino))
+
+
+def reduzir(arquivo: Path, lado: int) -> None:
+    """Reduz a imagem no lugar (o maior lado vira `lado`)."""
+    if SIPS:
+        subprocess.run([SIPS, '-Z', str(lado), str(arquivo)], capture_output=True)
+        return
+    tmp = arquivo.with_name(arquivo.stem + '.reduzida' + arquivo.suffix)
+    try:
+        _ffmpeg('-i', str(arquivo), '-frames:v', '1', '-vf', _escala(lado), str(tmp))
+        substituir(tmp, arquivo)
+    except (OSError, RuntimeError, subprocess.CalledProcessError):
+        tmp.unlink(missing_ok=True)
+
+
+def para_png(origem: Path, destino: Path) -> None:
+    """Converte qualquer imagem para PNG."""
+    if SIPS:
+        subprocess.run([SIPS, '-s', 'format', 'png', str(origem), '--out', str(destino)], capture_output=True, check=True)
+    else:
+        _ffmpeg('-i', str(origem), '-frames:v', '1', str(destino))
 
 
 def medidas(arquivo: Path) -> tuple[int, int] | None:
-    r = subprocess.run(['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', str(arquivo)], capture_output=True, text=True)
-    w = re.search(r'pixelWidth:\s*(\d+)', r.stdout)
-    h = re.search(r'pixelHeight:\s*(\d+)', r.stdout)
-    return (int(w.group(1)), int(h.group(1))) if w and h else None
+    if SIPS:
+        r = subprocess.run([SIPS, '-g', 'pixelWidth', '-g', 'pixelHeight', str(arquivo)], capture_output=True, text=True)
+        w = re.search(r'pixelWidth:\s*(\d+)', r.stdout)
+        h = re.search(r'pixelHeight:\s*(\d+)', r.stdout)
+        return (int(w.group(1)), int(h.group(1))) if w and h else None
+    if not shutil.which('ffprobe'):
+        return None
+    r = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height',
+                        '-of', 'csv=p=0:s=x', str(arquivo)], capture_output=True, text=True)
+    m = re.match(r'\s*(\d+)x(\d+)', r.stdout)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def abrir_no_sistema(caminho: Path) -> None:
+    """Abre a pasta/arquivo no Finder, no Explorer ou no gerenciador de arquivos."""
+    if os.name == 'nt':
+        os.startfile(str(caminho))   # noqa: S606
+    else:
+        subprocess.run(['open' if sys.platform == 'darwin' else 'xdg-open', str(caminho)], check=False)
 
 
 def para_lixeira(slug: str, id_: str, junto: list[str] | None = None) -> None:

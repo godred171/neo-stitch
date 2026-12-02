@@ -42,6 +42,16 @@ import time
 from typing import Callable
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import shutil
+
+# No Windows o npm é npm.cmd (o subprocess não acha "npm" sozinho)
+NPM = shutil.which('npm') or 'npm'
+# No Windows o mimetypes lê o registro, que às vezes diz text/plain para .js: o navegador recusa o módulo e o app fica em branco
+for _ext, _tipo in {'.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json',
+                    '.svg': 'image/svg+xml', '.wasm': 'application/wasm', '.mp4': 'video/mp4', '.webm': 'video/webm',
+                    '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json', '.html': 'text/html', '.png': 'image/png',
+                    '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp'}.items():
+    mimetypes.add_type(_tipo, _ext)
 from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -141,7 +151,7 @@ def abrir_pasta_impl(h, m, corpo):
     d = B.pasta(slug) / 'impl' / img / v
     if not d.is_dir():
         raise Erro('A pasta desta versão não existe.')
-    subprocess.run(['open', str(d)], check=False)
+    B.abrir_no_sistema(d)
     return {'ok': True}
 
 
@@ -598,8 +608,8 @@ def garantir_build() -> None:
     print('app/dist ausente ou desatualizado: compilando o app (npm run build)…', flush=True)
     try:
         if not (app / 'node_modules').is_dir():
-            subprocess.run(['npm', '--prefix', str(app), 'install'], check=True)
-        subprocess.run(['npm', '--prefix', str(app), 'run', 'build'], check=True, capture_output=True)
+            subprocess.run([NPM, '--prefix', str(app), 'install'], check=True)
+        subprocess.run([NPM, '--prefix', str(app), 'run', 'build'], check=True, capture_output=True)
     except (OSError, subprocess.CalledProcessError) as e:
         print(f'AVISO: não consegui compilar o app ({e}). Rode `npm --prefix app install && npm --prefix app run build`.',
               flush=True)
